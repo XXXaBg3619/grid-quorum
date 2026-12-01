@@ -145,8 +145,14 @@ def allocate(cfg, feeders: Mapping[str, Mapping], supply_kw: float) -> Dict[str,
 
 
 def decide(cfg, specs: Sequence[FeederSpec], view: Mapping[str, dict], measurement: Mapping,
-           slot: int) -> Dict[str, str]:
-    return allocate(cfg, feeder_inputs(cfg, specs, view, measurement, slot), measurement["supply_kw"])
+           slot: int, critical: Optional[Mapping[str, bool]] = None) -> Dict[str, str]:
+    """Target states for one slot. critical: feeders whose critical flag a governance change set
+    (experiment 8, E8b), overriding what their load parts say."""
+    feeders = feeder_inputs(cfg, specs, view, measurement, slot)
+    for f, c in (critical or {}).items():
+        if f in feeders:
+            feeders[f]["critical"] = bool(c)
+    return allocate(cfg, feeders, measurement["supply_kw"])
 
 
 def commands_for(cfg, targets: Mapping[str, str], view: Mapping[str, dict], seq_base: Mapping[str, int],

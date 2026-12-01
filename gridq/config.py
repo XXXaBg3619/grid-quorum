@@ -52,7 +52,7 @@ class GridConfig:
     dispatch_period_s: float = 300.0     # a new allocation decision every 5 minutes
     horizon_h: float = 24.0          # length of one island event
     chain_id: str = "island-1"
-    epoch: int = 1                   # the validator set is fixed (epoch changes are future work)
+    epoch: int = 1                   # the first epoch: fixed in exp1 to exp7; exp8 rotates seats (governance.py)
     command_ttl_s: float = 900.0     # secondary freshness check; sequence numbers and state versions come first
     report_inclusion_s: float = 60.0     # C, D: an honest validator prevotes nil on a block that leaves out a
                                         # substation report it has held this long before the slot (inf: no rule)

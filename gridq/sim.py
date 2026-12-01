@@ -50,8 +50,10 @@ class Simulator:
                  specs: Optional[Sequence[FeederSpec]] = None, supply: Optional[Supply] = None,
                  load_scale: float = 1.0, net: Optional[Network] = None,
                  partitions: Iterable[Tuple[float, float, Iterable[Iterable[str]]]] = (),
-                 checks: Iterable[str] = ALL_CHECKS, clock_offset_s: Union[float, Mapping[str, float]] = 0.0):
+                 checks: Iterable[str] = ALL_CHECKS, clock_offset_s: Union[float, Mapping[str, float]] = 0.0,
+                 governance=None):
         self.cfg, self.run_no = cfg, run
+        self.governance = governance            # C, D: governance.GovernanceRules (experiment 8), else none
         self.fault = fault if fault is not None else Honest()
         self.specs = list(specs) if specs is not None else default_island()
         self.checks, self.clock_offset_s = frozenset(checks), clock_offset_s
@@ -67,6 +69,8 @@ class Simulator:
             "load_scale": load_scale, "peak_kw": round(self.peak_kw, 1),
             "supply": [list(p) for p in self.supply.points], "checks": sorted(self.checks),
             "clock_offset_s": clock_offset_s})
+        if governance is not None:
+            self.log.run_meta["governance"] = governance.describe()
         self.island = Island(cfg, self.kernel, self.log, self.specs, self.loads, self.supply)
         self.arch = arches.get(cfg.arch)(self)
         self.link = self.arch.link

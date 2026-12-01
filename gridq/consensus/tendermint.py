@@ -47,6 +47,15 @@ they arrive (network.py):
              substation verifier's business. (A locked block that later turned
              invalid would stall the height.)
 
+Epochs (experiment 8): with a governance.Membership, every height has its
+epoch and the host whose key signs for each seat; digests name that epoch,
+signatures verify against the seat's host at that height, and node_up asks
+about the host now holding the seat. A committed rotation hands the moved
+seats to their new hosts at once (handover): a new Validator per seat starts
+from the committing node's chain at the next height, as a hot spare that
+followed the chain would, and the old one is retired. Without a Membership
+everything is as before: epoch cfg.epoch and the fixed key ring.
+
 Faults come only through the faults.py hooks, called with sim = the committee
 when it runs on its own (run_committee): node_up (a down node sends and
 receives nothing, its timers keep running), proposal and vote (what a
@@ -89,6 +98,7 @@ class Validator:
         self.height = 1
         self.future: List[dict] = []     # messages for height + 1 that arrived early
         self.synced: set = set()         # (peer, height, round) catch-up answers already sent
+        self.retired = False             # its seat moved to another host (experiment 8)
         self._reset()
 
     def _reset(self) -> None:
@@ -127,7 +137,7 @@ class Validator:
         if not isinstance(block, dict):
             return False
         c, slot = self.cfg, block.get("slot")
-        if (block.get("chain_id") != c.chain_id or block.get("epoch") != c.epoch
+        if (block.get("chain_id") != c.chain_id or block.get("epoch") != self.com.epoch_at(self.height)
                 or block.get("height") != self.height or block.get("prev") != self.last_hash
                 or not isinstance(slot, int) or not self.last_slot < slot <= self.com.slot_of(self.com.kernel.now)):
             return False
@@ -137,7 +147,7 @@ class Validator:
 
     # ---------- rounds and steps ----------
     def start_height(self, height: int, t: float) -> None:
-        if height == self.height and self.round < 0:
+        if height == self.height and self.round < 0 and not self.retired:
             self.start_round(0, t)
 
     def start_round(self, r: int, t: float) -> None:
@@ -155,7 +165,8 @@ class Validator:
 
     def _new_block(self, r: int, t: float) -> dict:
         payload = self.com.propose_fn(self, self.height, r, t) if self.com.propose_fn else {}
-        return make_block(self.cfg, self.height, self.last_hash, self.com.slot_of(t), self.name, r, payload)
+        return make_block(self.cfg, self.height, self.last_hash, self.com.slot_of(t), self.name, r, payload,
+                          self.com.epoch_at(self.height))
 
     def _vote(self, kind: str, bid: Optional[str], t: float) -> None:
         self.step = kind
@@ -166,7 +177,7 @@ class Validator:
         self.com.timer(max(t, not_before) + v, self._timeout, kind, self.height, r)
 
     def _timeout(self, step: str, height: int, r: int, t: float) -> None:
-        if (self.height, self.round, self.step) != (height, r, step):
+        if (self.height, self.round, self.step) != (height, r, step) or self.retired:
             return
         self.com.log_timeout(self, t)
         if step == PROPOSE:
@@ -180,6 +191,8 @@ class Validator:
 
     # ---------- receiving ----------
     def on_message(self, msg: dict, t: float) -> None:
+        if self.retired:
+            return
         if msg.get("type") == "commit":
             self._on_catch_up(msg, t)
             return
@@ -222,9 +235,9 @@ class Validator:
             self.bodies.setdefault(bid, block)
         pol = msg.get("pol")
         if 0 <= vr < r and isinstance(pol, dict):
-            digest = vote_digest(self.cfg, PREVOTE, self.height, vr, bid)
+            digest = vote_digest(self.cfg, PREVOTE, self.height, vr, bid, self.com.epoch_at(self.height))
             for voter, sig in pol.items():
-                if self.com.keys.verify(voter, digest, sig):
+                if self.com.verify(voter, self.height, digest, sig):
                     self.add_vote(PREVOTE, vr, voter, bid, sig)
 
     def _on_vote(self, msg: dict) -> None:
@@ -269,11 +282,11 @@ class Validator:
                 return
             if h < self.height:
                 continue
-            if verify_commit(self.com.keys, self.cfg, block, proof) or not self.is_valid(block):
+            if self.com.verify_commit(block, proof) or not self.is_valid(block):
                 return
-            digest = vote_digest(self.cfg, PRECOMMIT, h, proof["round"], proof["block"])
+            digest = vote_digest(self.cfg, PRECOMMIT, h, proof["round"], proof["block"], self.com.epoch_at(h))
             for voter, sig in sorted(proof["sigs"].items()):   # the proof's precommits count as heard,
-                if voter in self.com.nodes and self.com.keys.verify(voter, digest, sig):   # so a double vote shows
+                if voter in self.com.nodes and self.com.verify(voter, h, digest, sig):   # so a double vote shows
                     self.add_vote(PRECOMMIT, proof["round"], voter, proof["block"], sig)
             self._decide(block, proof, "sync", t)
 
@@ -361,18 +374,25 @@ class Committee:
                                                      for a proposal (default: none); may differ
                                                      between nodes, so it never blocks a commit
     on_decide(node, header, proof, t)                called at every node's commit
+    membership                                       governance.Membership: epochs and the host of
+                                                     each seat (default: none, epoch cfg.epoch)
+    on_handover(seat, source_node, t)                called when a committed rotation hands a seat
+                                                     to a new host (lasthop: the seat's reports)
     """
 
     def __init__(self, cfg, kernel: Kernel, net: Network, *, keys: Optional[KeyRing] = None,
                  log: Optional[EventLog] = None, fault: Optional[Fault] = None, sim=None,
                  names: Optional[Sequence[str]] = None, propose_fn: Optional[Callable] = None,
                  valid_fn: Optional[Callable] = None, on_decide: Optional[Callable] = None,
-                 prevote_fn: Optional[Callable] = None):
+                 prevote_fn: Optional[Callable] = None, membership=None):
         self.cfg, self.kernel, self.net = cfg, kernel, net
+        self.membership = membership
+        self.on_handover: Optional[Callable] = None
         self.names = list(names) if names is not None else [f"v{i}" for i in range(cfg.n_validators)]
         if len(self.names) != cfg.n_validators or len(set(self.names)) != len(self.names):
             raise ValueError("need cfg.n_validators distinct validator names")
-        self.keys = keys if keys is not None else KeyRing(self.names, cfg.seed)
+        self.keys = keys if keys is not None else (membership.keys if membership is not None
+                                                   else KeyRing(self.names, cfg.seed))
         self.log = log if log is not None else EventLog()
         self.fault = fault if fault is not None else Honest()
         self.sim = sim if sim is not None else self
@@ -404,6 +424,25 @@ class Committee:
     def proposer(self, height: int, rnd: int) -> str:
         return self.names[(height + rnd) % len(self.names)]
 
+    # ---------- epochs and keys (experiment 8; without a membership: cfg.epoch and the key ring) ----------
+    def epoch_at(self, height) -> int:
+        return self.cfg.epoch if self.membership is None else self.membership.epoch_at(height)
+
+    def sign(self, node: str, height, digest: str) -> str:
+        return self.keys.sign(node, digest) if self.membership is None else self.membership.sign(node, height, digest)
+
+    def verify(self, node: str, height, digest: str, sig) -> bool:
+        if self.membership is None:
+            return self.keys.verify(node, digest, sig)
+        return self.membership.verify(node, height, digest, sig)
+
+    def verify_commit(self, block, proof) -> str:
+        return verify_commit(self.keys, self.cfg, block, proof, self.membership)
+
+    def host(self, node: str) -> str:
+        """The host running `node`'s seat now."""
+        return node if self.membership is None else self.membership.host_now(node)
+
     def schedule_height(self, node: Validator, t: float) -> None:
         """Start the node's next height when the slot after its last block starts."""
         slot = node.last_slot + 1
@@ -416,7 +455,7 @@ class Committee:
 
     # ---------- messages ----------
     def up(self, node: str, t: float) -> bool:
-        return self.fault.node_up(self.sim, node, t)
+        return self.fault.node_up(self.sim, self.host(node), t)
 
     def _send(self, src: str, dst: str, msg: dict, msg_id: str, t: float) -> None:
         self.stats["sent"] += 1
@@ -442,15 +481,15 @@ class Committee:
             vr = msg.get("valid_round")
             if s != self.proposer(h, r) or not isinstance(vr, int):
                 return False
-            digest = proposal_digest(self.cfg, h, r, block_id(msg.get("block")), vr)
+            digest = proposal_digest(self.cfg, h, r, block_id(msg.get("block")), vr, self.epoch_at(h))
         elif typ in (PREVOTE, PRECOMMIT):
-            digest = vote_digest(self.cfg, typ, h, r, msg.get("block_id"))
+            digest = vote_digest(self.cfg, typ, h, r, msg.get("block_id"), self.epoch_at(h))
         else:
             return False
-        return self.keys.verify(s, digest, msg.get("sig"))
+        return self.verify(s, h, digest, msg.get("sig"))
 
     def send_proposal(self, node: Validator, block: dict, vr: int, pol: Optional[dict], t: float) -> None:
-        if not self.up(node.name, t):
+        if node.retired or not self.up(node.name, t):
             return
         h, r = node.height, node.round
         sent = self.fault.proposal(self.sim, node.name, h, r, block, list(self.names))
@@ -468,7 +507,7 @@ class Committee:
             if bid not in msgs:
                 msgs[bid] = {"type": "proposal", "height": h, "round": r, "block": blk, "valid_round": vr,
                              "pol": pol, "sender": node.name,
-                             "sig": self.keys.sign(node.name, proposal_digest(self.cfg, h, r, bid, vr))}
+                             "sig": self.sign(node.name, h, proposal_digest(self.cfg, h, r, bid, vr, self.epoch_at(h)))}
                 if isinstance(blk, dict):
                     node.bodies.setdefault(bid, blk)     # the proposer knows every block it sent
             groups[bid].append(dst)
@@ -476,7 +515,7 @@ class Committee:
         self._log_sent(EventKind.PROPOSAL, node, groups, block_id(block), t, valid_round=vr)
 
     def send_vote(self, node: Validator, kind: str, bid: Optional[str], t: float) -> None:
-        if not self.up(node.name, t):
+        if node.retired or not self.up(node.name, t):
             return
         h, r = node.height, node.round
         sent = self.fault.vote(self.sim, node.name, kind, h, r, bid, list(self.names))
@@ -489,7 +528,7 @@ class Committee:
             b = sent[dst]
             if b not in msgs:
                 m = {"type": kind, "height": h, "round": r, "block_id": b, "sender": node.name,
-                     "sig": self.keys.sign(node.name, vote_digest(self.cfg, kind, h, r, b))}
+                     "sig": self.sign(node.name, h, vote_digest(self.cfg, kind, h, r, b, self.epoch_at(h)))}
                 if kind == PRECOMMIT and b is not None and b in node.bodies:
                     m["block"] = node.bodies[b]
                 msgs[b] = m
@@ -500,7 +539,7 @@ class Committee:
     def send_catch_up(self, node: Validator, peer: str, height: int, rnd: int, t: float) -> None:
         """Answer a peer still at `height` with every block and proof from there on."""
         key = (peer, height, rnd)
-        if key in node.synced or height > len(node.chain) or not self.up(node.name, t):
+        if key in node.synced or height > len(node.chain) or node.retired or not self.up(node.name, t):
             return
         node.synced.add(key)
         entries = [({k: v for k, v in e.items() if k != "hash"}, p)
@@ -539,6 +578,23 @@ class Committee:
                          "sigs": proof["sigs"]})
         if self.on_decide is not None:
             self.on_decide(node, header, proof, t)
+        if self.membership is not None:
+            for seat in sorted(self.membership.committed(h, header)):
+                self._handover(seat, node, t)
+
+    def _handover(self, seat: str, source: Validator, t: float) -> None:
+        """A committed rotation moved `seat` to a new host: a fresh validator for the seat, holding the
+        committing node's chain, starts the next height; the old one sends nothing more."""
+        old = self.nodes[seat]
+        old.retired = True
+        new = Validator(seat, self)
+        new.chain, new.proofs = list(source.chain), list(source.proofs)
+        new.height = len(new.chain) + 1
+        self.nodes[seat] = new
+        self.stats["handovers"] += 1
+        if self.on_handover is not None:
+            self.on_handover(seat, source, t)
+        self.schedule_height(new, t)
 
     # ---------- results ----------
     def honest(self) -> List[str]:

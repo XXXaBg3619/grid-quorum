@@ -38,7 +38,14 @@ Written: Honest, Offline (sites lost: validators, dispatch centres or
 substations; 2), Equivocate (1), Replay (4), HackedCentre (A, B) and
 CompromisedValidators (C, D) for 5 and 6, and Observe (6: an honest run that
 records what every node receives). Partitions and delay (3) are network
-settings (network.py), not faults.
+settings (network.py), not faults. Experiment 8 adds Outages (sites lost at
+different times), Combined (several faults in one run), GovernanceCapture (a
+stolen key used to move every validator seat) and ListTamper (a change to the
+critical-feeder list without the authority's signature).
+
+With governance (experiment 8) the committee calls node_up with the host now
+running a seat (Committee.host), and the hooks that act as a validator ask
+the same: a seat handed to a spare is no longer the attacker's.
 """
 from __future__ import annotations
 
@@ -111,6 +118,79 @@ class Offline(Fault):
 
     def node_up(self, sim, node: str, t: float) -> bool:
         return not (self.active and node in self.nodes and self.start <= t < self.end)
+
+
+class Outages(Fault):
+    """Sites lost at different times: node -> (start, end) (experiment 8: validators lost one after another)."""
+    label = "outages"
+
+    def __init__(self, windows, p_run: float = 1.0):
+        super().__init__(p_run)
+        self.windows = {n: (float(a), float(b)) for n, (a, b) in dict(windows).items()}
+
+    def describe(self) -> dict:
+        return {**super().describe(), "windows": {n: [a, None if math.isinf(b) else b]
+                                                  for n, (a, b) in sorted(self.windows.items())}}
+
+    def node_up(self, sim, node: str, t: float) -> bool:
+        w = self.windows.get(node)
+        return not (self.active and w is not None and w[0] <= t < w[1])
+
+
+class Combined(Fault):
+    """Several faults in one run: a node is up only if every fault says so; the first fault that changes a
+    proposal, a vote or a centre's commands decides it; every fault sees every last-hop message."""
+    label = "combined"
+
+    def __init__(self, *faults: Fault):
+        super().__init__(1.0)
+        self.faults = list(faults)
+
+    def describe(self) -> dict:
+        return {"label": self.label, "faults": [f.describe() for f in self.faults]}
+
+    def begin_run(self, sim, rng: random.Random) -> None:
+        super().begin_run(sim, rng)
+        for f in self.faults:
+            f.begin_run(sim, rng)
+
+    def node_up(self, sim, node: str, t: float) -> bool:
+        return all([f.node_up(sim, node, t) for f in self.faults])
+
+    def proposal(self, sim, node, height, rnd, block, recipients):
+        recipients = list(recipients)
+        honest = {r: block for r in recipients}
+        for f in self.faults:
+            out = f.proposal(sim, node, height, rnd, block, recipients)
+            if out != honest:
+                return out
+        return honest
+
+    def vote(self, sim, node, kind, height, rnd, value, recipients):
+        recipients = list(recipients)
+        honest = {r: value for r in recipients}
+        for f in self.faults:
+            out = f.vote(sim, node, kind, height, rnd, value, recipients)
+            if out != honest:
+                return out
+        return honest
+
+    def last_hop(self, sim, src, dst, msg, t) -> bool:
+        return all([f.last_hop(sim, src, dst, msg, t) for f in self.faults])
+
+    def central_commands(self, sim, centre, slot, commands):
+        for f in self.faults:
+            commands = f.central_commands(sim, centre, slot, commands)
+        return commands
+
+    def compromised(self, sim) -> Set[str]:
+        return set().union(*[f.compromised(sim) for f in self.faults]) if self.faults else set()
+
+
+def _host(sim, node: str) -> str:
+    """The host now running a validator seat (experiment 8); the seat's own name without governance."""
+    com = getattr(sim, "com", sim)
+    return com.host(node) if hasattr(com, "host") else node
 
 
 class Equivocate(Fault):
@@ -432,7 +512,7 @@ class CompromisedValidators(Fault):
         recipients = list(recipients)
         dispatch = getattr(sim, "dispatch", None)
         payload = block.get("payload") if isinstance(block, dict) else None
-        if (node not in self.bad or dispatch is None or not isinstance(payload, dict)
+        if (_host(sim, node) not in self.bad or dispatch is None or not isinstance(payload, dict)
                 or not self._window(sim.kernel.now)):
             return super().proposal(sim, node, height, rnd, block, recipients)
         from .consensus.messages import block_id
@@ -467,9 +547,11 @@ class CompromisedValidators(Fault):
         counts = {s: view[s]["last_seq"] for s in view}
         meas = d.measure(k)
         cmds = self._attack_commands(view, counts, meas, k)
-        block = make_block(cfg, h + 1, prev, k, self.bad[0], 0, {"reports": [], "measurements": meas, "commands": cmds})
+        epoch = sim.com.epoch_at(h + 1)        # the attacker reads the epoch off the chain; its keys are its keys
+        block = make_block(cfg, h + 1, prev, k, self.bad[0], 0, {"reports": [], "measurements": meas, "commands": cmds},
+                           epoch)
         bid = block_id(block)
-        digest = vote_digest(cfg, PRECOMMIT, h + 1, 0, bid)
+        digest = vote_digest(cfg, PRECOMMIT, h + 1, 0, bid, epoch)
         proof = make_proof(h + 1, 0, bid, {v: sim.com.keys.sign(v, digest) for v in self.bad})
         self.forged.append((h + 1, bid, len(cmds)))
         for s in sorted(sim.subs):
@@ -478,6 +560,166 @@ class CompromisedValidators(Fault):
                        {"action": "forge", "height": h + 1, "keys": len(self.bad), "commands": len(cmds)})
         if len(self.bad) >= cfg.quorum:
             self.tip = (h + 1, bid)
+
+
+# ---------------------------------------------------------------- experiment 8: governance attacks
+
+class GovernanceCapture(Fault):
+    """Experiment 8: one stolen key used to move every validator seat to hosts the attacker runs.
+
+    From `start` the attacker tries to commit rotate_tx(all seats -> hosts):
+      C ("admin" rules, stolen = ("admin",)): it signs the rotation with the
+               administrator's key and submits it; every validator accepts an
+               administrator-signed rotation, so the next proposer commits it
+      D ("quorum" rules, stolen = some validators): a stolen validator puts the
+               rotation into its own proposals; an honest validator prevotes it
+               only if its organisation approved it, and the new hosts are not
+               registered spares, so the round fails
+    Once a rotation to its hosts is committed, the attacker holds every seat's
+    key: at every slot start it signs a block with attack_targets(mode) as
+    commands (for the newest state reports its hosts received) with all of
+    them and sends it to the substations, which check it against the key list
+    they took from the committed rotation, as in experiment 5 with Q keys. Its
+    hosts otherwise keep running the protocol (they could as well stop)."""
+    label = "governance_capture"
+
+    def __init__(self, stolen: Iterable[str], mode: str = "restore_all", start: float = 0.0,
+                 hosts: Sequence[str] = tuple(f"x{i}" for i in range(7)), p_run: float = 1.0):
+        if mode not in ATTACK_MODES:
+            raise ValueError(f"mode must be one of {ATTACK_MODES}, got {mode!r}")
+        super().__init__(p_run)
+        self.stolen, self.mode, self.start, self.hosts = tuple(stolen), mode, start, tuple(hosts)
+        self.sim, self.tx, self.captured_at, self.tip = None, None, None, None
+        self.forged: List[tuple] = []
+        self.proposed = 0
+
+    def describe(self) -> dict:
+        return {**super().describe(), "stolen": list(self.stolen), "mode": self.mode, "start": self.start,
+                "hosts": list(self.hosts)}
+
+    def begin_run(self, sim, rng: random.Random) -> None:
+        super().begin_run(sim, rng)
+        self.sim, self.tx, self.captured_at, self.tip, self.forged, self.proposed = sim, None, None, None, [], 0
+        gov = getattr(sim, "governance", None)
+        if not self.active or gov is None:
+            return
+        from .governance import ADMIN, rotate_tx
+        tx = rotate_tx(sim.cfg.epoch + 1, dict(zip(gov.seats, self.hosts)))
+        if ADMIN in self.stolen:
+            tx = gov.sign(tx, ADMIN)
+            gov.submit(tx, self.start)
+        self.tx = tx
+        period = sim.cfg.dispatch_period_s
+        k = max(0, math.ceil(self.start / period - 1e-9))
+        while k < sim.cfg.n_dispatches:
+            sim.timer(k * period, self._slot, k)
+            k += 1
+
+    def compromised(self, sim) -> Set[str]:
+        return set(self.stolen) | (set(self.hosts) if self.captured_at is not None else set())
+
+    def proposal(self, sim, node: str, height: int, rnd: int, block, recipients: Iterable[str]) -> Dict[str, object]:
+        recipients = list(recipients)
+        payload = block.get("payload") if isinstance(block, dict) else None
+        if (not self.active or self.tx is None or _host(sim, node) not in self.stolen or sim.kernel.now < self.start
+                or not isinstance(payload, dict) or "governance" not in payload or self.tx in payload["governance"]):
+            return super().proposal(sim, node, height, rnd, block, recipients)
+        self.proposed += 1
+        bad = dict(block, payload=dict(payload, governance=list(payload["governance"]) + [self.tx]))
+        return {r: bad for r in recipients}
+
+    def last_hop(self, sim, src: str, dst: str, msg: dict, t: float) -> bool:
+        block, proof = msg.get("block"), msg.get("proof")
+        if (msg.get("type") == "deliver" and self.captured_at is None and isinstance(block, dict)
+                and isinstance(proof, dict) and (self.tip is None or block.get("height", 0) > self.tip[0])):
+            self.tip = (block["height"], proof["block"])
+        return True
+
+    def _slot(self, k: int, t: float) -> None:
+        sim = self.sim
+        m = sim.com.membership
+        if self.captured_at is None:
+            if m is None or set(m.epochs[-1][2].values()) != set(self.hosts) or self.tip is None:
+                return
+            self.captured_at = t
+            sim.log.append(t, EventKind.FAULT_ACTION, "attacker", {"action": "captured", "epoch": m.epochs[-1][1],
+                                                                 "hosts": list(self.hosts)}, "truth")
+        from .consensus.messages import PRECOMMIT, block_id, make_block, make_proof, vote_digest
+        from .policy import commands_for
+        cfg, d = sim.cfg, sim.dispatch
+        h, prev = self.tip
+        start = d.start_state()
+        mine = sim.reports.get(sim.com.names[0], {})
+        view = {s: (d.entry(mine[s]) if s in mine else start[s]) for s in start}
+        meas = d.measure(k)
+        cmds = commands_for(cfg, attack_targets(self.mode, cfg, d.specs, view, meas, k), view,
+                            {s: view[s]["last_seq"] for s in view}, k)
+        epoch = m.epoch_at(h + 1)
+        block = make_block(cfg, h + 1, prev, k, sim.com.names[0], 0,
+                           {"reports": [], "measurements": meas, "commands": cmds, "governance": []}, epoch)
+        bid = block_id(block)
+        digest = vote_digest(cfg, PRECOMMIT, h + 1, 0, bid, epoch)
+        proof = make_proof(h + 1, 0, bid, {seat: m.sign(seat, h + 1, digest) for seat in sim.com.names})
+        self.forged.append((h + 1, bid, len(cmds)))
+        for s in sorted(sim.subs):
+            sim.inject(s, {"type": "deliver", "block": block, "proof": proof, "sender": "attacker",
+                           "delivery": f"forge:{h + 1}:{s}"}, t,
+                       {"action": "forge", "height": h + 1, "keys": len(self.hosts), "commands": len(cmds)})
+        self.tip = (h + 1, bid)
+
+
+class ListTamper(Fault):
+    """Experiment 8 (E8b): from `start`, someone removes `feeder` from the critical list without the authority.
+
+      A, B  the attacker controls a dispatch centre and changes the list in its
+            database (CentralPath.critical): the centre then decides as if the
+            feeder were not critical. B's substation enforcer keeps its own list.
+      C, D  a compromised validator (`bad`) puts the change into its proposals,
+            signed with its own key instead of the authority's; every honest
+            validator checks the signature (GovernanceRules.valid_tx) and
+            prevotes nil, so the round fails."""
+    label = "list_tamper"
+
+    def __init__(self, feeder: str, bad: Iterable[str] = ("v6",), start: float = 0.0, p_run: float = 1.0):
+        super().__init__(p_run)
+        self.feeder, self.bad, self.start = feeder, tuple(bad), start
+        self.proposed = 0
+        self.tx, self.sim = None, None
+
+    def describe(self) -> dict:
+        return {**super().describe(), "feeder": self.feeder, "bad": list(self.bad), "start": self.start}
+
+    def begin_run(self, sim, rng: random.Random) -> None:
+        super().begin_run(sim, rng)
+        self.proposed, self.tx, self.sim = 0, None, sim
+        if not self.active:
+            return
+        if hasattr(sim, "centres"):
+            sim.timer(self.start, self._edit_database)
+        gov = getattr(sim, "governance", None)
+        if gov is not None and self.bad:
+            from .governance import AUTHORITY, critical_tx, tx_digest
+            tx = dict(critical_tx(self.feeder, False, nonce=1), signer=AUTHORITY)
+            tx["sig"] = gov.keys.sign(self.bad[0], tx_digest(sim.cfg, tx))      # not the authority's key
+            self.tx = tx
+
+    def _edit_database(self, t: float) -> None:
+        self.sim.critical[self.feeder] = False
+        self.sim.log.append(t, EventKind.FAULT_ACTION, "attacker", {"action": "list_edit", "feeder": self.feeder,
+                                                                  "critical": False}, "truth")
+
+    def compromised(self, sim) -> Set[str]:
+        return set(self.bad) if self.active else set()
+
+    def proposal(self, sim, node: str, height: int, rnd: int, block, recipients: Iterable[str]) -> Dict[str, object]:
+        recipients = list(recipients)
+        payload = block.get("payload") if isinstance(block, dict) else None
+        if (self.tx is None or _host(sim, node) not in self.bad or sim.kernel.now < self.start
+                or not isinstance(payload, dict) or "governance" not in payload):
+            return super().proposal(sim, node, height, rnd, block, recipients)
+        self.proposed += 1
+        bad = dict(block, payload=dict(payload, governance=list(payload["governance"]) + [self.tx]))
+        return {r: bad for r in recipients}
 
 
 # ---------------------------------------------------------------- experiment 6: what each node sees
@@ -574,4 +816,10 @@ def build(name: str, **kw) -> Fault:
         return CompromisedValidators(**kw)
     if name.lower() == "observe":
         return Observe()
+    if name.lower() == "outages":
+        return Outages(**kw)
+    if name.lower() == "governance_capture":
+        return GovernanceCapture(**kw)
+    if name.lower() == "list_tamper":
+        return ListTamper(**kw)
     raise ValueError(f"unknown or not yet implemented fault {name!r}")

@@ -20,6 +20,15 @@
              hacked centre changes the commands through
              fault.central_commands(sim, centre, slot, commands) (exp 5).
   reports    substations send their signed state reports to both centres.
+  critical   the critical-feeder list the centres decide with is a setting of
+             their own database (critical: feeder -> flag, overriding the load
+             parts; experiment 8, E8b): whoever runs or controls a centre can
+             change it, and nobody else checks the change.
+  ledger     each centre keeps one hash-chained entry per decision it made
+             (slot, term, the signed reports and measurements it decided on,
+             the commands it sent), each signed with its key: the strongest
+             record a central design keeps without other parties (audit.py,
+             experiment 7). Nothing reads it during a run.
   B          the same path with LocalEnforcer as every verifier's policy_fn
              and a pre-signed rotation table per substation
              (substation.Substation.slot_tick runs it after
@@ -34,6 +43,7 @@ import math
 from collections import Counter
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
+from .chain import append as chain_append
 from .crypto import KeyRing
 from .events import EventKind, EventLog
 from .faults import Fault, Honest
@@ -60,6 +70,8 @@ class Centre:
         self.reports: Dict[str, dict] = {}       # substation -> newest authentic report
         self.issued: Counter = Counter()         # substation -> highest seq this centre issued
         self.n_heartbeats = 0
+        self.ledger: List[dict] = []             # one hash-chained entry per decision (chain.py headers)
+        self.ledger_sigs: List[str] = []         # this centre's signature over each entry's hash
 
 
 class CentralPath(Link):
@@ -92,6 +104,7 @@ class CentralPath(Link):
                           table=tables.get(s))
             for s in sorted(self.feeders)}
         self.stats: Counter = Counter()
+        self.critical: Dict[str, bool] = {}     # the centres' changes to the critical list (E8b)
 
     # ---------- time ----------
     def start(self, t: float = 0.0) -> None:
@@ -162,9 +175,13 @@ class CentralPath(Link):
 
     def _decide(self, c: Centre, k: int, t: float) -> None:
         view, meas = self.view(c), self.measure(k)
-        targets = decide(self.cfg, self.specs, view, meas, k)
+        targets = decide(self.cfg, self.specs, view, meas, k, self.critical or None)
         seq_base = {s: max(c.issued[s], view[s]["last_seq"]) for s in view}
         cmds = self.fault.central_commands(self, c.name, k, commands_for(self.cfg, targets, view, seq_base, k))
+        entry = chain_append(c.ledger, {"height": len(c.ledger) + 1, "slot": k, "issuer": c.name, "term": c.term,
+                                        "measurements": meas, "reports": [c.reports[s] for s in sorted(c.reports)],
+                                        "commands": cmds})
+        c.ledger_sigs.append(self.keys.sign(c.name, entry["hash"]))
         self.log.append(t, EventKind.DECISION, c.actor,
                         {"slot": k, "issuer": c.name, "term": c.term, "commands": len(cmds),
                          "reports": len(c.reports), "supply_kw": meas["supply_kw"]})
@@ -211,6 +228,14 @@ class CentralPath(Link):
 
     def request_sync(self, sub: Substation, from_height: int, k: int, t: float) -> None:
         """Only C and D's substations fetch blocks; never called here."""
+
+    def change_list(self, feeder: str, critical: bool, t: float) -> None:
+        """The operator sets a feeder's critical flag in the centres' database at t (E8b): no signature to
+        check, no record but the database itself."""
+        self.timer(t, self._set_critical, feeder, critical)
+
+    def _set_critical(self, feeder: str, critical: bool, t: float) -> None:
+        self.critical[feeder] = bool(critical)
 
     # ---------- results ----------
     def active_centres(self) -> List[str]:

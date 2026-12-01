@@ -1,15 +1,18 @@
 # grid-quorum
 戰時一個變成孤島的區域，即使調度中心被駭或被炸，剩下的電力仍照政府定的規則、依當下的電力狀態分配。
 
-這是「區塊鏈導論」期末專題的模擬器：在同一套政策和情境下比較四種調度架構（A 中央調度加備援、B 中央調度加變電所在地規則檢查、C 台電內部 BFT、D 多組織 BFT），注入作惡節點、節點離線、網路分區、舊指令重放、組合式違規和共因失效，量測安全性、可用性與延遲。
+這是「區塊鏈導論」期末專題的模擬器：在同一套政策和情境下比較四種調度架構（A 中央調度加備援、B 中央調度加變電所在地規則檢查、C 台電內部 BFT、D 多組織 BFT），注入作惡節點、節點離線、網路分區、舊指令重放、組合式違規和共因失效，量測安全性、可用性與延遲；再看區塊鏈比 BFT 共識多出來的兩件事：事後稽核帳本（誰改得了紀錄、能點名誰），以及在鏈上換驗證者和改關鍵饋線名單（治理交易）。
 
-> 目前進度：完成設計文件 §7 的第 1 到 5 步，六個實驗都寫好、全部通過，加分項的 Docker 展示也完成（見下方「Docker 展示」）。v0.1 骨架從 evsim（BlokcChin@796b43c）搬來可直接沿用的模組並改成電網用途；加上逐節點的 BFT 共識（`gridq/consensus/`，已通過對理論值的檢查）、變電所輕節點驗證與最後一跳（`gridq/verifier.py`、`gridq/lasthop.py`）、簡化電力模型、合成負載、分配政策和 A／B／C／D 四種決策路徑（`gridq/power.py`、`loads.py`、`policy.py`、`central.py`、`sim.py`），以及六種故障（`gridq/faults.py`）和共因模型（`gridq/theory.py`）。
+> 目前進度：完成設計文件 §7 的第 1 到 7 步，八個實驗都寫好、全部通過，加分項的 Docker 展示也完成（見下方「Docker 展示」）。exp7 帳本稽核（`gridq/audit.py`）和 exp8 鏈上治理（`gridq/governance.py`）是第一次報告後加的。v0.1 骨架從 evsim（BlokcChin@796b43c）搬來可直接沿用的模組並改成電網用途；加上逐節點的 BFT 共識（`gridq/consensus/`，已通過對理論值的檢查）、變電所輕節點驗證與最後一跳（`gridq/verifier.py`、`gridq/lasthop.py`）、簡化電力模型、合成負載、分配政策和 A／B／C／D 四種決策路徑（`gridq/power.py`、`loads.py`、`policy.py`、`central.py`、`sim.py`），以及六種故障（`gridq/faults.py`）和共因模型（`gridq/theory.py`）。
 >
 > 主要結果（數字見 [docs/DESIGN.md](docs/DESIGN.md) §7）：
 > - 不超過 f 個雙重簽名、離線或被分開的驗證者時，從沒有兩個衝突的區塊被提交，訊息不遺失時每個時槽照常決策（遺失時要靠重送，見 §6）；超過 f 時正確停下、恢復後接上，f + 1 個雙簽者造成的衝突都可追責（exp1、exp2、exp3）。
 > - 有序號或狀態版本檢查時，重放的舊指令全部被擋下（exp4）。
 > - 被駭的調度中心一個節點就能讓 A、B 執行有害的指令；B 的在地檢查只擋得住明顯違規，擋不住「每道合規、合起來超載」的全部復電。C、D 要被攻破 5 個驗證者（Q）才偽造得了指令（exp5）。
 > - C、D 被讀走全島資料只要攻破 1 個節點，癱瘓要 3 個，偽造要 5 個；A、B 三樣都只要 1 個。在示意的假設下，D 的組織比較多，被讀走的機會比 C 高，被癱瘓或偽造的機會比 C 低（exp6 的分界圖）。
+> - 事後改寫紀錄：D 只要有一份副本或一座變電所的紀錄沒被改就抓得到，串通到 Q 個重簽 proof 的人全部被點名（可證明的雙簽）；A 的中心改自己的帳本並重簽，翻轉指令查得到「中心」，悄悄改輸入什麼都查不到。exp5 裡 5 把金鑰偽造的每個區塊，事後都找得到、簽它的 5 個驗證者都被點名（exp7）。
+> - 兩個驗證者被炸後，其他組織核准把席位換給預先登記的備援，第三個再失守仍照常調度，不換就停擺；換掉被炸站點外洩的金鑰後，偽造不再有效。治理規則本身是攻擊面：C 只要偷到管理者一把金鑰就能把 7 個席位全換成攻擊者的，D 偷到一個驗證者的金鑰做不到。關鍵饋線名單在 D 的鏈上，只有政府簽章的變更生效，而且 7 份帳本都有紀錄（exp8）。
+> - 加入 exp7、exp8 後從頭重跑：exp1 到 exp6 的輸出和第一次報告時逐位元組相同。
 > - Docker 展示用同一份共識和驗證程式跑在 11 個容器上（真的 Ed25519 簽章、UDP 網路）：停 2 個驗證者照常出塊，停 3 個或 4｜3 分區就停住、變電所維持現狀，恢復後接上；雙簽者被其他節點抓到；重放、竄改、2 把金鑰的偽造、別條鏈的區塊都被變電所拒絕；只有拿到 5 把金鑰才偽造得了（§7 第 5 步）。
 
 ## 快速開始
@@ -17,7 +20,7 @@
 只需 Python 3.10 以上，不用安裝套件。
 
 ```bash
-python3 -m unittest discover -s tests       # 全部 184 個測試，約 30 秒（沒有 cryptography 套件時跳過 8 個即時模式測試）
+python3 -m unittest discover -s tests       # 全部 217 個測試，約 30 秒（沒有 cryptography 套件時跳過 8 個即時模式測試）
 python3 experiments/check_consensus.py      # 共識對理論值的檢查，4 核約 1 分鐘
 python3 experiments/check_island.py         # 四種架構在同一個孤島上（問題 22），4 核約 2 分鐘
 python3 experiments/exp1_equivocation.py    # exp1 作惡節點，4 核約 3 分鐘
@@ -26,7 +29,9 @@ python3 experiments/exp3_partition.py       # exp3 分區、延遲、干擾，4 
 python3 experiments/exp4_replay.py          # exp4 舊指令重放，4 核約 1 分鐘
 python3 experiments/exp5_joint_overload.py  # exp5 每道合規、合起來有害，4 核約 3 分鐘
 python3 experiments/exp6_common_cause.py    # exp6 共因失效，約 10 秒
-bash experiments/run_all.sh                 # 先跑測試，再跑全部實驗
+python3 experiments/exp7_audit.py           # exp7 帳本稽核，4 核約 2 分鐘
+python3 experiments/exp8_governance.py      # exp8 鏈上治理，4 核約 5 分鐘
+bash experiments/run_all.sh                 # 先跑測試，再跑全部實驗（4 核約 15 分鐘）
 ```
 
 每個實驗都可以加 `--quick` 做冒煙測試。執行時間有上限的機器可以分批：`--shard 0/4` 到 `--shard 3/4` 各跑四分之一，再用同樣的參數加 `--merge 4` 合併，結果和一次跑完相同。
@@ -83,7 +88,9 @@ gridq/              模擬器套件
   theory.py         理論值，用來驗證模擬結果；共因模型
   metrics.py        統計工具與指標（孤島、故障期間、每個節點看得到什麼、被攻破的機率）
   svgchart.py       SVG 圖表
-  faults.py         故障注入：離線、雙重簽名、重放、被駭的中心、被攻破的驗證者、觀察者
+  faults.py         故障注入：離線、雙重簽名、重放、被駭的中心、被攻破的驗證者、觀察者；exp8 的分批失守、組合、奪權、竄改名單
+  audit.py          exp7 的事後稽核：五項檢查、改寫帳本、雙簽點名
+  governance.py     exp8 的鏈上治理：換席位與關鍵饋線名單的交易、epoch 排程
   arch/             A／B／C／D 四種架構
   consensus/        BFT 共識：逐節點狀態機、commit proof
   verifier.py       變電所驗證器（輕節點）
@@ -99,6 +106,7 @@ experiments/        實驗腳本，輸出 CSV 加 meta.json
   check_consensus.py  共識對理論值的檢查
   check_island.py     四種架構在同一個孤島上的檢查與供電敏感度
   exp1_equivocation.py ... exp6_common_cause.py  六個故障實驗
+  exp7_audit.py, exp8_governance.py              帳本稽核與鏈上治理
   run_all.sh          一次重跑全部
 results/main/       實驗結果（CSV、meta.json、SVG）
 demo/               Docker 展示：Dockerfile、docker-compose.yml、情境腳本 scenario.py

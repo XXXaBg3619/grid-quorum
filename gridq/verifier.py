@@ -24,7 +24,10 @@ Checks in this order; the first one that fails is the reason logged in
 COMMAND_REJECTED (REJECT_REASONS):
 
   binding    wrong_chain, wrong_epoch: not this island's chain or not the
-             fixed validator set (epoch changes are future work)
+             validator set it trusts now (the fixed epoch 1, or with
+             governance its own view, switched by committed rotations:
+             experiment 8; a later epoch more than one height ahead waits
+             as a gap until the rotation's block is applied)
   order      stale_seq: the block's height is not above the trusted header.
              A copy of the trusted header itself is dropped as a duplicate,
              without an event: every validator sends every block
@@ -133,7 +136,7 @@ class Verifier:
                  centre=None, checks: Iterable[str] = ALL_CHECKS,
                  clock_offset_s: float = 0.0, policy_fn: Optional[Callable] = None,
                  interlock_fn: Optional[Callable] = None, on_switch: Optional[Callable] = None,
-                 log: Optional[EventLog] = None):
+                 log: Optional[EventLog] = None, members=None):
         checks = frozenset(checks)
         if not checks <= ALL_CHECKS:
             raise ValueError(f"unknown checks {sorted(checks - ALL_CHECKS)}; known: {CHECKS}")
@@ -154,6 +157,18 @@ class Verifier:
         self.last_seq = 0
         self.version = 0
         self.stats: Counter = Counter()
+        # What the substation keeps for an audit after the event (audit.py, experiment 7); nothing reads it here.
+        self.accepted: List[dict] = []         # C, D: every block applied, with its hash and commit proof
+        self.refused: List[dict] = []          # C, D: blocks with a proof that were refused, unless already applied
+        self.receipts: List[dict] = []         # A, B: every centre-signed command whose signature verified
+        self.last_reject = ""
+        # C, D with governance (experiment 8): the epoch and validator keys trusted now (governance.LocalView),
+        # changed only by applying a block that carries a rotation; None: the fixed set of cfg.epoch.
+        self.members = members
+
+    @property
+    def epoch(self) -> int:
+        return self.cfg.epoch if self.members is None else self.members.epoch
 
     def local_time(self, t: float) -> float:
         return t + self.clock_offset_s
@@ -163,14 +178,29 @@ class Verifier:
         """Check a block and its commit proof, then run this substation's commands in it.
 
         Returns "applied", "rejected", "duplicate" (a copy of the trusted
-        header) or "gap" (valid, but more than one height ahead)."""
+        header) or "gap" (valid, but more than one height ahead). A refused
+        block that came with a proof is kept (refused) unless it is a late copy
+        of a block already applied: a short or conflicting proof is evidence."""
+        status = self._on_block(block, proof, t, delivery, src)
+        if status == "rejected" and isinstance(block, dict) and isinstance(proof, dict):
+            h = block.get("height")
+            if not any(a["height"] == h and a["hash"] == proof.get("block") for a in self.accepted[-8:]):
+                self.refused.append({"height": h, "block": block, "proof": proof, "reason": self.last_reject})
+        return status
+
+    def _on_block(self, block, proof, t: float, delivery: str, src: str) -> str:
         cmds = commands_for(block, self.name)
         h = block.get("height") if isinstance(block, dict) else None
         ctx = {"substation": self.name, "height": h, "delivery": delivery, "from": src}
         if "binding" in self.checks:
             if not isinstance(block, dict) or block.get("chain_id") != self.cfg.chain_id:
                 return self._reject(cmds, "wrong_chain", ctx, t)
-            if block.get("epoch") != self.cfg.epoch:
+            expected = self.cfg.epoch if self.members is None else self.members.epoch_at(h)
+            if block.get("epoch") != expected:
+                if (self.members is not None and type(h) is int and h > self.tip_height + 1
+                        and type(block.get("epoch")) is int and block["epoch"] > self.epoch):
+                    self.stats["gap"] += 1          # a later epoch: its rotation is in a block not applied yet
+                    return "gap"
                 return self._reject(cmds, "wrong_epoch", ctx, t)
         if not isinstance(h, int) or isinstance(h, bool):
             return self._reject(cmds, "insufficient_quorum", ctx, t)
@@ -188,6 +218,9 @@ class Verifier:
             if not verify_chain([dict(block, hash=proof["block"])], prev=self.tip_hash)["ok"]:
                 return self._reject(cmds, "header_mismatch", ctx, t)
             self.tip_height, self.tip_hash = h, proof["block"]
+        self.accepted.append({"height": h, "hash": proof["block"], "block": block, "proof": proof})
+        if self.members is not None:
+            self.members.apply(block)            # a rotation: later blocks need the new hosts' keys
         self.stats["blocks"] += 1
         for c in cmds:
             self._execute(c, ctx, t)
@@ -195,7 +228,7 @@ class Verifier:
 
     def _committed(self, block, proof) -> bool:
         if "binding" in self.checks:
-            return verify_commit(self.keys, self.cfg, block, proof) == ""
+            return verify_commit(self.keys, self.cfg, block, proof, self.members) == ""
         # Without the binding check, count signatures against the chain and epoch the
         # block itself names, as a gateway that only counts signatures would.
         named = SimpleNamespace(chain_id=block.get("chain_id"), epoch=block.get("epoch"),
@@ -219,6 +252,7 @@ class Verifier:
         issuer = envelope.get("issuer")
         if issuer not in self.centres or not self.keys.verify(issuer, digest, envelope.get("sig")):
             return self._reject(cmds, "bad_signature", ctx, t)
+        self.receipts.append(envelope)
         if cmd.get("substation") != self.name:
             return self._reject(cmds, "unknown_feeder", ctx, t)
         return "applied" if self._execute(cmd, ctx, t) else "rejected"
@@ -291,6 +325,7 @@ class Verifier:
 
     def _reject(self, cmds: List[dict], reason: str, ctx: dict, t: float) -> str:
         self.stats[reason] += 1
+        self.last_reject = reason
         for c in cmds:
             self._log_reject(c, reason, ctx, t)
         return "rejected"

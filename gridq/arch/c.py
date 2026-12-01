@@ -26,7 +26,7 @@ class ArchC(Architecture):
                        checks=sim.checks, clock_offset_s=sim.clock_offset_s,
                        dispatch=lambda sub_keys, reports_of: PolicyDispatch(sim.cfg, sim.specs, sub_keys, sim.measure,
                                                                             reports_of),
-                       verifier_kw=sim.verifier_kw())
+                       verifier_kw=sim.verifier_kw(), governance=getattr(sim, "governance", None))
 
     @property
     def orgs(self):

@@ -20,6 +20,13 @@
              RotatingDispatch, one group of feeders off per dispatch slot
              without a power model, is what experiment 4 and the tests use.
 
+  governance with a governance.GovernanceRules (experiment 8): every block
+             also carries a "governance" list (seat rotations, critical-list
+             changes) that every validator checks (GovernanceRules.valid_list)
+             and that its organisation must approve before it prevotes
+             (prevote_check); a committed rotation switches the committee's
+             and every substation's key list from the next height on.
+
 Every validator-to-substation message passes fault.last_hop (which may record
 or drop it) and then the network; LastHop.inject() is how an attacker on the
 link sends. run_lasthop() builds one island (committee, substations, network)
@@ -37,6 +44,7 @@ from .consensus import Committee
 from .crypto import KeyRing
 from .events import EventKind, EventLog
 from .faults import Fault, Honest
+from .governance import Membership, critical_overrides
 from .kernel import PRIO_MESSAGE, Kernel
 from .loads import FeederSpec, by_substation
 from .network import Network
@@ -90,6 +98,8 @@ class ChainDispatch:
         self._seen: Dict[str, tuple] = {}          # node -> (chain length, view, commands per substation)
         self._checked: Dict[str, tuple] = {}       # node -> (chain length, {id(block): (block, valid)})
         self.floor_of: Optional[Callable[[str, float], Mapping[str, int]]] = None   # (validator, time) -> versions
+        self.gov = None                            # governance.GovernanceRules (experiment 8), set by LastHop
+        self._gov_seen: Dict[str, tuple] = {}      # node -> (chain length, governance state)
 
     # ---------- what a subclass defines ----------
     def start_state(self) -> Dict[str, dict]:
@@ -104,7 +114,7 @@ class ChainDispatch:
         return {}
 
     def block_commands(self, view: Mapping[str, dict], counts: Mapping[str, int], slot: int,
-                       extras: Mapping) -> List[dict]:
+                       extras: Mapping, critical: Optional[Mapping[str, bool]] = None) -> List[dict]:
         raise NotImplementedError
 
     # ---------- shared ----------
@@ -124,6 +134,22 @@ class ChainDispatch:
             self._seen[node.name] = (len(node.chain), view, counts)
         return view, counts
 
+    def gov_state(self, node) -> Optional[dict]:
+        """The governance state after the node's decided chain (None without governance)."""
+        if self.gov is None:
+            return None
+        n, state = self._gov_seen.get(node.name, (0, None))
+        if state is None or n > len(node.chain):
+            n, state = 0, self.gov.start_state()
+        if n < len(node.chain):
+            for header in node.chain[n:]:
+                state = self.gov.advance(state, (header.get("payload") or {}).get("governance") or ())
+            self._gov_seen[node.name] = (len(node.chain), state)
+        return state
+
+    def payload_keys(self) -> set:
+        return {"reports", "commands", *self.EXTRA} | ({"governance"} if self.gov is not None else set())
+
     def authentic(self, r) -> bool:
         """A state report signed by a known substation, naming exactly its feeders."""
         return valid_report(self.cfg, self.sub_keys, self.feeders, r, self.FULL_REPORTS)
@@ -140,8 +166,13 @@ class ChainDispatch:
         reports = [mine[s] for s in sorted(mine) if s in view and mine[s]["version"] > view[s]["version"]]
         slot = node.com.slot_of(t)
         extras = self.extras(slot)
-        return {"reports": reports, **extras,
-                "commands": self.block_commands(self._updated(view, reports), counts, slot, extras)}
+        if self.gov is None:
+            return {"reports": reports, **extras,
+                    "commands": self.block_commands(self._updated(view, reports), counts, slot, extras)}
+        state = self.gov_state(node)
+        return {"reports": reports, **extras, "governance": self.gov.pending(node.name, t, state),
+                "commands": self.block_commands(self._updated(view, reports), counts, slot, extras,
+                                                critical_overrides(state))}
 
     def valid(self, node, block) -> bool:
         """The application check (Committee valid_fn); remembered per node and height."""
@@ -154,8 +185,20 @@ class ChainDispatch:
             hit = seen[id(block)] = (block, self._valid(node, block))
         return hit[1]
 
+    def prevote_check(self, node, block) -> bool:
+        """Committee prevote_fn: the validator's organisation approves the block's governance transactions
+        (experiment 8), and the block leaves out no state report it has held for a while (includes_reports)."""
+        if self.gov is not None:
+            payload = block.get("payload") if isinstance(block, dict) else None
+            txs = payload.get("governance") if isinstance(payload, dict) else None
+            now = node.com.kernel.now
+            if not isinstance(txs, list) or not all(isinstance(tx, dict) and self.gov.approves(node.name, tx, now)
+                                                    for tx in txs):
+                return False
+        return self.includes_reports(node, block)
+
     def includes_reports(self, node, block) -> bool:
-        """Committee prevote_fn: no substation's state that this validator has known for a while is left out."""
+        """No substation's state that this validator has known for a while is left out."""
         if self.floor_of is None or not math.isfinite(self.cfg.report_inclusion_s):
             return True
         payload = block.get("payload") if isinstance(block, dict) else None
@@ -169,7 +212,7 @@ class ChainDispatch:
 
     def _valid(self, node, block) -> bool:
         payload = block.get("payload")
-        if not isinstance(payload, dict) or set(payload) != {"reports", "commands", *self.EXTRA}:
+        if not isinstance(payload, dict) or set(payload) != self.payload_keys():
             return False
         reports = payload["reports"]
         if not isinstance(reports, list) or not all(self.authentic(r) for r in reports):
@@ -183,7 +226,11 @@ class ChainDispatch:
         extras = {k: payload[k] for k in self.EXTRA}
         if extras != self.extras(block["slot"]):
             return False
-        return payload["commands"] == self.block_commands(self._updated(view, reports), counts, block["slot"], extras)
+        state = self.gov_state(node)
+        if state is not None and not self.gov.valid_list(payload["governance"], state):
+            return False
+        return payload["commands"] == self.block_commands(self._updated(view, reports), counts, block["slot"], extras,
+                                                          critical_overrides(state))
 
 
 class RotatingDispatch(ChainDispatch):
@@ -222,7 +269,7 @@ class RotatingDispatch(ChainDispatch):
                     k += 1
         return out
 
-    def block_commands(self, view, counts, slot, extras) -> List[dict]:
+    def block_commands(self, view, counts, slot, extras, critical=None) -> List[dict]:
         return self.commands(view, counts, slot)
 
 
@@ -256,8 +303,8 @@ class PolicyDispatch(ChainDispatch):
     def extras(self, slot: int) -> dict:
         return {"measurements": self.measure(slot)}
 
-    def block_commands(self, view, counts, slot, extras) -> List[dict]:
-        targets = decide(self.cfg, self.specs, view, extras["measurements"], slot)
+    def block_commands(self, view, counts, slot, extras, critical=None) -> List[dict]:
+        targets = decide(self.cfg, self.specs, view, extras["measurements"], slot, critical)
         return commands_for(self.cfg, targets, view, counts, slot)
 
 
@@ -268,7 +315,10 @@ class LastHop(Link):
     decides (default: RotatingDispatch with `groups`); verifier_kw are extra
     Verifier arguments (sim.py: the island's interlock and switch hooks).
     Also the `sim` that fault hooks receive: hop.com is the committee, hop.subs
-    the substations, hop.inject() sends as an attacker."""
+    the substations, hop.inject() sends as an attacker. governance: a
+    governance.GovernanceRules (experiment 8): its keys become the validators'
+    key ring, the committee gets the epoch schedule (governance.Membership) and
+    every substation its own view of it."""
 
     def __init__(self, cfg, kernel: Kernel, net: Network, *, feeders: Mapping[str, Sequence[str]],
                  log: Optional[EventLog] = None, fault: Optional[Fault] = None,
@@ -276,8 +326,13 @@ class LastHop(Link):
                  clock_offset_s: Union[float, Mapping[str, float]] = 0.0, groups: int = 3,
                  keys: Optional[KeyRing] = None,
                  dispatch: Optional[Callable[[KeyRing, Callable], ChainDispatch]] = None,
-                 verifier_kw: Optional[Mapping] = None):
+                 verifier_kw: Optional[Mapping] = None, governance=None):
         self.cfg, self.kernel, self.net = cfg, kernel, net
+        self.governance = governance
+        membership = None
+        if governance is not None:
+            keys = governance.keys
+            membership = Membership(cfg, governance.seats, keys, governance.spares)
         self.log = log if log is not None else EventLog()
         self.fault = fault if fault is not None else Honest()
         checks = frozenset(checks)
@@ -288,16 +343,20 @@ class LastHop(Link):
         self.dispatch = (dispatch(self.sub_keys, reports_of) if dispatch is not None else
                          RotatingDispatch(cfg, feeders, self.sub_keys, groups, reports_of=reports_of))
         self.dispatch.floor_of = self.report_floor
+        self.dispatch.gov = governance
         self.com = Committee(cfg, kernel, net, keys=keys, log=self.log, fault=self.fault, sim=self,
                              propose_fn=self.dispatch.propose, valid_fn=self.dispatch.valid,
-                             on_decide=self.forward, prevote_fn=self.dispatch.includes_reports)
+                             on_decide=self.forward, prevote_fn=self.dispatch.prevote_check, membership=membership)
+        self.com.on_handover = self._handover
         if set(feeders) & set(self.com.names):
             raise ValueError("substation and validator names must differ")
         offsets = clock_offset_s if isinstance(clock_offset_s, Mapping) else {s: clock_offset_s for s in feeders}
         start = self.dispatch.start_state()
         self.subs: Dict[str, Substation] = {
             s: Substation(self, Verifier(cfg, s, dict(start[s]["states"]), keys=self.com.keys, checks=checks,
-                                         clock_offset_s=offsets.get(s, 0.0), log=self.log, **(verifier_kw or {})))
+                                         clock_offset_s=offsets.get(s, 0.0), log=self.log,
+                                         members=membership.view() if membership is not None else None,
+                                         **(verifier_kw or {})))
             for s in sorted(feeders)}
         self.issued: set = set()
         self.stats: Counter = Counter()
@@ -307,6 +366,15 @@ class LastHop(Link):
         self.com.start(t)
         for s in self.subs.values():
             self.timer(t + self.cfg.dispatch_period_s / 2.0, s.heartbeat)
+
+    def up(self, node: str, t: float) -> bool:
+        """A validator seat is up when the host running it now is (Committee.host); others as named."""
+        return self.fault.node_up(self, self.com.host(node) if node in self.com.nodes else node, t)
+
+    def _handover(self, seat: str, source, t: float) -> None:
+        """A seat moved to a hot spare: it has followed the substations' reports like the source validator."""
+        self.reports[seat] = dict(self.reports[source.name])
+        self.report_log[seat] = defaultdict(list, {s: list(v) for s, v in self.report_log[source.name].items()})
 
     # ---------- validators -> substations ----------
     def forward(self, node, header: dict, proof: dict, t: float) -> None:
