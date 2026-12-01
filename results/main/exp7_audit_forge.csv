@@ -1,0 +1,10 @@
+mode,mode_label,attacker,arch,label,compromised,runs,executed_runs,attack_sent,attack_executed,forged_executed,found_share,rule_share,named_mean,named_wrong,refused_kept,online_evidence,passed
+restore_all,全部復電,A,A,A：駭入調度中心,1,20,1.0,1174.8,1174.8,,,0.9838,1.0,0,,0,True
+restore_all,全部復電,C4,C,C、D：4 把金鑰（少於 Q）,4,20,0.0,1285.3,0.0,0.0,,,4.0,0,1000.4,0,True
+restore_all,全部復電,C5,C,C、D：5 把金鑰（Q）,5,20,1.0,1174.8,1174.8,250.1,1.0,0.9886,5.0,0,7002.8,0,True
+cut_critical,切掉關鍵饋線,A,A,A：駭入調度中心,1,20,1.0,64.0,64.0,,,1.0,1.0,0,,0,True
+cut_critical,切掉關鍵饋線,C4,C,C、D：4 把金鑰（少於 Q）,4,20,0.0,1164.8,0.0,0.0,,,4.0,0,1000.4,0,True
+cut_critical,切掉關鍵饋線,C5,C,C、D：5 把金鑰（Q）,5,20,1.0,64.0,64.0,250.1,1.0,0.9928,5.0,0,7002.8,0,True
+starve,讓 S4 一直停電,A,A,A：駭入調度中心,1,20,1.0,37.5,37.5,,,0.9972,1.0,0,,0,True
+starve,讓 S4 一直停電,C4,C,C、D：4 把金鑰（少於 Q）,4,20,0.0,299.0,0.0,0.0,,,4.0,0,1000.4,0,True
+starve,讓 S4 一直停電,C5,C,C、D：5 把金鑰（Q）,5,20,1.0,37.5,37.5,250.1,1.0,0.9884,5.0,0,7002.8,0,True

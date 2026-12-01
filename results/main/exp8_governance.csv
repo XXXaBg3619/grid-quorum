@@ -1,0 +1,7 @@
+case,label,runs,rotated,rotated_before_loss,rotation_after_strike_h,switched_share,fresh_after_loss,fresh_after_loss_ci95,ufls_after_loss,critical_served_share,served_share,served_share_ci95,fairness,fairness_ci95,availability,passed
+D0.5,D：0.5 小時後核准,20,1.0,1.0,0.542,1.0,1.0,0.0,0.0,1.0,0.4916,0.0015,0.999,0.0007,1.0,True
+D2,D：2 小時後核准,20,1.0,1.0,2.043,1.0,1.0,0.0,0.0,1.0,0.4916,0.0015,0.999,0.0007,1.0,True
+D10,D：10 小時後核准（太晚）,20,0.0,0.0,,0.0,0.0,0.0,0.0,1.0,0.4723,0.0017,0.7346,0.0071,0.5,True
+D,D：不換,20,0.0,0.0,,0.0,0.0,0.0,0.0,1.0,0.4723,0.0017,0.7346,0.0071,0.5,True
+A,A：中心打擊時失守、備援 12 點失守,20,0.0,0.0,,0.0,0.0,0.0,0.0,1.0,0.4723,0.0024,0.7335,0.006,0.4988,True
+B,B：同 A，之後跑預排輪停表,20,0.0,0.0,,0.0,0.0,0.0,0.0,1.0,0.427,0.002,0.9979,0.0007,0.4988,True

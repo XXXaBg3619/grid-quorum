@@ -1,0 +1,5 @@
+case,label,arch,runs,rotated,captured,executed_runs,executed,refused_proof,same_as_honest,ufls_after,ufls_slots_after,critical_served_share,served_share,passed
+revoke_rotated,外洩金鑰｜D：2 小時內換掉被炸的 v5、v6,D,20,1.0,0.0,0.0,0.0,1041.2,,0.0,0.0,1.0,0.4916,True
+revoke_not,外洩金鑰｜D：沒換，v5、v6 的金鑰仍有效,D,20,0.0,0.0,1.0,1007.8,0.0,,181.8,0.9518,1.0,0.5086,True
+capture_C,奪權｜C：偷到台電管理者金鑰,C,20,1.0,1.0,1.0,1184.2,0.0,0.0,229.4,0.9598,1.0,0.5203,True
+capture_D,奪權｜D：偷到 1 個驗證者金鑰,D,20,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,1.0,0.4916,True

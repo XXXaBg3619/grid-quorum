@@ -1,0 +1,4 @@
+arch,label,runs,shelter_on_before,shelter_on_after,hospital_on_honest,hospital_on_tampered,hospital_runs_cut,tamper_changed_decisions,tamper_on_ledger,add_on_every_ledger,tamper_proposals,refused_by_rule,critical_served_tampered,passed
+A,A：名單在中心資料庫,20,0.3109,1.0,1.0,0.9598,1.0,1.0,0.0,0.0,0.0,0.0,0.9916,True
+B,B：中心資料庫＋變電所自己的固定名單,20,0.3109,1.0,1.0,1.0,0.0,1.0,0.0,0.0,0.0,148.3,1.0,True
+D,D：名單在鏈上，變更要政府簽章,20,0.3109,0.9958,1.0,1.0,0.0,0.0,0.0,1.0,34.0,0.0,1.0,True

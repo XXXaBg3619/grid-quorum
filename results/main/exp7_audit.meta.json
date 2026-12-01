@@ -1,0 +1,141 @@
+{
+  "git_commit": "051d3f6",
+  "experiment": "exp7_audit",
+  "step": "docs/DESIGN.md section 7, step 6",
+  "seeds": 5,
+  "runs_per_seed": 4,
+  "part": "tamper",
+  "positions_per_edit_and_island": 10,
+  "config": {
+    "arch": "D",
+    "n_validators": 7,
+    "round_timeout_s": 3.0,
+    "vote_timeout_s": 1.0,
+    "timeout_delta_s": 0.5,
+    "net_delay_s": 0.05,
+    "net_jitter_s": 0.05,
+    "link_loss_p": 0.0,
+    "link_loss_model": "iid",
+    "link_outage_mean_s": 600.0,
+    "link_retries": 0,
+    "link_retry_gap_s": 1.0,
+    "dispatch_period_s": 300.0,
+    "horizon_h": 24.0,
+    "chain_id": "island-1",
+    "epoch": 1,
+    "command_ttl_s": 900.0,
+    "report_inclusion_s": 60.0,
+    "start_hour": 0.0,
+    "load_noise": 0.03,
+    "supply_profile": [
+      [
+        0.0,
+        0.7
+      ],
+      [
+        3.0,
+        0.7
+      ],
+      [
+        3.0,
+        0.45
+      ],
+      [
+        14.0,
+        0.45
+      ],
+      [
+        20.0,
+        0.6
+      ]
+    ],
+    "supply_jitter_h": 1.0,
+    "cold_load_multiplier": 2.0,
+    "cold_load_decay_s": 1800.0,
+    "ufls_margin": 0.05,
+    "ufls_delay_s": 2.0,
+    "blackstart_s": 3600.0,
+    "balance_check_s": 60.0,
+    "reserve_margin": 0.05,
+    "min_dwell_s": 1800.0,
+    "heartbeat_s": 30.0,
+    "failover_s": 90.0,
+    "local_max_switch": 2,
+    "fallback_after_s": 900.0,
+    "plan_supply_share": 0.4,
+    "runs": 30,
+    "seed": 0,
+    "f": 2,
+    "quorum": 5
+  },
+  "silent_factors": [
+    0.8,
+    1.2,
+    0.85,
+    1.15,
+    0.9,
+    1.1,
+    0.95,
+    1.05
+  ],
+  "tamperers": {
+    "D1": {
+      "label": "D：1 個驗證者改自己那份",
+      "colluding_validators": 1
+    },
+    "D2": {
+      "label": "D：2 個串通（f）",
+      "colluding_validators": 2
+    },
+    "D4": {
+      "label": "D：4 個串通（少於 Q）",
+      "colluding_validators": 4
+    },
+    "D5": {
+      "label": "D：5 個串通（Q，可重簽證明）",
+      "colluding_validators": 5
+    },
+    "D7": {
+      "label": "C 內部人員，或 D 的 7 個全串通",
+      "colluding_validators": 7
+    },
+    "A": {
+      "label": "A：調度中心改自己的紀錄並重簽",
+      "colluding_validators": null
+    }
+  },
+  "checks": {
+    "chain": "雜湊鏈\n自身",
+    "signed": "簽章\n（Q 簽／中心簽）",
+    "replicas": "其他\n副本",
+    "light": "變電所\n留存",
+    "rule": "規則\n重算",
+    "any": "任一\n發現"
+  },
+  "false_alarms_untouched": {
+    "D": {
+      "chain": 0,
+      "signed": 0,
+      "replicas": 0,
+      "light": 0,
+      "rule": 0,
+      "named": 0
+    },
+    "A": {
+      "chain": 0,
+      "signed": 0,
+      "replicas": 0,
+      "light": 0,
+      "rule": 0,
+      "named": 0
+    }
+  },
+  "pass_rule": "untouched records: no check flags, nobody named; D: light 100 %, chain 0 %, signed 100 % iff t < Q, replicas 100 % iff t < 7, rule 100 % for a flipped command and 0 % for a quiet input, any 100 %; t >= Q: every rewrite names >= f + 1 colluders, never an honest validator; A: a flipped command caught by rule and receipts (100 %), naming only the centre; a quiet input rewrite caught by nothing",
+  "all_passed": true,
+  "known_issues": [
+    "the tamperer signs new proofs at each proof's own round; one that signs in another round turns provable double signing into Tendermint's 'amnesia', which needs the prevotes to prove, so the naming column would be empty (detection is unchanged: the substations' hashes differ)",
+    "the substations' records are taken as untouched: they are four devices of the grid operator in this island; an attacker who also controls every substation's storage is outside the model",
+    "A's strongest fair form: its database is already a signed hash chain, mirrored at the backup. Both belong to one operator, so the replica check cannot catch that operator",
+    "the measured supply is the one input no one signs at the source (a simplification: every validator reads the same values, lasthop.PolicyDispatch); a state report is signed by its substation, so editing one fails its signature in A as in D"
+  ]
+}
